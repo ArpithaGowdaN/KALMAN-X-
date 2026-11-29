@@ -49,7 +49,7 @@
 #endif
 
 /* Set to 1 if that side's wheels turn the wrong way */
-#define LEFT_INVERT   1
+#define LEFT_INVERT   0
 #define RIGHT_INVERT  0
 
 #define START_SPEED   8          /* 3..10 = 30..100 % */

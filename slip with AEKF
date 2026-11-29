@@ -2,13 +2,11 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Step 4 - Full Adaptive Slip-Compensated Kalman Filter (EKF)
-  * @team           : Kalman X (TerraNav)
+  * @brief          : Kalman X - Powered Motor Drive + Slip Distance Tracker
   ******************************************************************************
   */
 /* USER CODE END Header */
 
-/* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,41 +16,52 @@
 #define M_PI 3.14159265358979323846f
 #endif
 
+/* Motor Pins */
+#define L_IN1_PORT          GPIOA
+#define L_IN1_PIN           GPIO_PIN_8    // D7
+#define L_IN2_PORT          GPIOA
+#define L_IN2_PIN           GPIO_PIN_9    // D8
+
+#define R_IN3_PORT          GPIOA
+#define R_IN3_PIN           GPIO_PIN_10   // D2
+#define R_IN4_PORT          GPIOB
+#define R_IN4_PIN           GPIO_PIN_3    // D3
+
+#define LEFT_INVERT         0
+#define RIGHT_INVERT        0
+
 /* Physical Constants */
 #define WHEEL_RADIUS_M          0.033f   // 33 mm radius (66 mm wheel)
-#define ENCODER_PPR             20.0f    // 20 pulses per revolution slotted disc
+#define ENCODER_PPR             20.0f    // 20 pulses per revolution
 #define MPU6050_ADDR            (0x68 << 1)
-#define SLIP_THRESHOLD_MPS      0.25f    // 25 cm/s discrepancy triggers slip
 
-/* Nominal vs Inflated Measurement Noise Covariance */
-#define R_ENC_NOMINAL           0.02f    // Normal traction variance
-#define R_ENC_INFLATED          2.00f    // 100x inflated variance during slip (Ignores wheels)
+#define SLIP_THRESHOLD_MPS      0.20f    // 20 cm/s discrepancy triggers slip
+#define R_ENC_NOMINAL           0.02f
+#define R_ENC_INFLATED          2.00f    // 100x noise covariance inflation
 
-/* Peripherals */
 I2C_HandleTypeDef hi2c1;
 UART_HandleTypeDef huart2;
 
-/* Global Tick Counters (Updated via EXTI ISR on PC0 & PC1) */
+/* Encoder Tick Counters (Updated via EXTI ISR on PC0 & PC1) */
 volatile uint32_t left_ticks_total  = 0;
 volatile uint32_t right_ticks_total = 0;
 
-/* Calibrated Gyro & Accel Offsets */
-float bias_gz = 0.0f;
+/* Calibrated Biases */
 float bias_ax = 0.0f;
+float bias_gz = 0.0f;
 
-/* =========================================================================
- * KALMAN FILTER STATE VARIABLES
- * ========================================================================= */
-// Raw Dead Reckoning (The Unfiltered Baseline - Will drift during slip!)
-float raw_x_m = 0.0f;
+/* Distance & Estimation Variables */
+float total_dist_wheel_m = 0.0f;
+float total_dist_true_m  = 0.0f;
+float v_ekf_mps          = 0.0f;
+float P_v                = 0.1f;
 
-// Kalman X Estimated State (Slip-Compensated!)
-float ekf_x_m   = 0.0f;
-float ekf_v_mps = 0.0f;
-float P_v       = 0.1f;  // Velocity error covariance
-float heading_rad = 0.0f;
+/* Motor PWM State */
+int cl = 1, cr = 1;          // Start driving both forward
+int duty = 7;                // 70% forward speed
+int step_pwm = 0;
+int kick = 300;              // 0.3s kickstart pulse
 
-/* Private function prototypes */
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
@@ -61,6 +70,23 @@ static void MX_I2C1_Init(void);
 int __io_putchar(int ch) {
     HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, 10);
     return ch;
+}
+
+static void drive(int left, int right) {
+    if (LEFT_INVERT)  left  = -left;
+    if (RIGHT_INVERT) right = -right;
+
+    // Left Motor (PA8, PA9)
+    HAL_GPIO_WritePin(L_IN1_PORT, L_IN1_PIN, left  > 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(L_IN2_PORT, L_IN2_PIN, left  < 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+    // Right Motor Primary (PA10, PB3)
+    HAL_GPIO_WritePin(R_IN3_PORT, R_IN3_PIN, right > 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(R_IN4_PORT, R_IN4_PIN, right < 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+    // Right Motor Mirror (PB5, PB10)
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5,  right > 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, right < 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
 int main(void)
@@ -72,8 +98,10 @@ int main(void)
   MX_USART2_UART_Init();
   MX_I2C1_Init();
 
+  drive(0, 0); // Safety: Motors OFF during calibration
+
   printf("\r\n====================================================================\r\n");
-  printf("   KALMAN X: STEP 4 - ADAPTIVE SLIP-COMPENSATED KALMAN FILTER (EKF) \r\n");
+  printf("   KALMAN X: POWERED AUTONOMOUS DRIVE + ADAPTIVE SLIP TRACKING      \r\n");
   printf("====================================================================\r\n");
 
   // 1. Wake up MPU-6050
@@ -81,14 +109,12 @@ int main(void)
   HAL_I2C_Mem_Write(&hi2c1, MPU6050_ADDR, 0x6B, 1, &pwr, 1, 100);
   HAL_Delay(50);
 
-  // 2. Set DLPF to ~42 Hz to filter mechanical motor vibration
   uint8_t dlpf = 0x03;
   HAL_I2C_Mem_Write(&hi2c1, MPU6050_ADDR, 0x1A, 1, &dlpf, 1, 100);
 
-  // 3. Automated 2-second Gyro & Accel Calibration on Startup
-  printf("[CALIB] Keep rover completely still on floor for 2 seconds...\r\n");
-  float sum_gz = 0.0f;
-  float sum_ax = 0.0f;
+  // 2. Automated 2-second Still Calibration
+  printf("[CALIB] Keep rover still for 2 seconds. Calibrating...\r\n");
+  float sum_ax = 0.0f, sum_gz = 0.0f;
   const int SAMPLES = 200;
 
   for (int i = 0; i < SAMPLES; i++) {
@@ -104,38 +130,45 @@ int main(void)
 
   bias_ax = sum_ax / SAMPLES;
   bias_gz = (sum_gz / SAMPLES) * (3.14159f / (180.0f * 131.0f));
-  printf("[OK] Calibration complete! Ax_bias = %d cm/s2 | Gz_bias = %d mrad/s\r\n\r\n",
+  printf("[OK] Calibration complete! Ax_bias = %d cm/s2 | Gz_bias = %d mrad/s\r\n",
          (int)(bias_ax * 100.0f), (int)(bias_gz * 1000.0f));
-  printf("WATCH: Compare RAW_X (drifting baseline) vs EKF_X (Kalman protected)!\r\n");
+  printf("[ENGAGE] Motors starting NOW! Press 'x' in terminal to stop.\r\n");
   printf("--------------------------------------------------------------------\r\n");
 
   uint32_t last_left_ticks  = 0;
   uint32_t last_right_ticks = 0;
-
   const float METERS_PER_TICK = (2.0f * M_PI * WHEEL_RADIUS_M) / ENCODER_PPR;
-  const float DT = 0.1f; // 100ms time step
+  const float DT = 0.05f; // 50ms loop (20 Hz)
 
-  /* Infinite loop at 10 Hz */
+  /* Infinite Loop */
   while (1)
   {
-    // -------------------------------------------------------------
-    // A. SENSOR READS (IMU & ENCODERS)
-    // -------------------------------------------------------------
-    float accel_x_mps2 = 0.0f;
-    uint8_t imu_buf[14];
-
-    if (HAL_I2C_Mem_Read(&hi2c1, MPU6050_ADDR, 0x3B, 1, imu_buf, 14, 100) == HAL_OK) {
-        int16_t raw_ax = (int16_t)((imu_buf[0] << 8) | imu_buf[1]);
-        int16_t raw_gz = (int16_t)((imu_buf[12] << 8) | imu_buf[13]);
-
-        accel_x_mps2 = ((float)raw_ax * (9.80665f / 16384.0f)) - bias_ax;
-        float gz_cal = ((float)raw_gz * (3.14159f / (180.0f * 131.0f))) - bias_gz;
-
-        heading_rad += gz_cal * DT;
-        if (heading_rad > M_PI)  heading_rad -= (2.0f * M_PI);
-        if (heading_rad < -M_PI) heading_rad += (2.0f * M_PI);
+    // Keyboard check (Press 'x' to stop)
+    uint8_t c;
+    if (HAL_UART_Receive(&huart2, &c, 1, 1) == HAL_OK) {
+        if (c == 'x' || c == ' ') {
+            cl = 0; cr = 0; drive(0, 0);
+        } else if (c == 'w') {
+            cl = 1; cr = 1; kick = 200;
+        }
     }
 
+    // Software PWM Motor Drive
+    int current_duty = (kick > 0) ? 10 : duty;
+    if (kick > 0) kick--;
+    int on = (step_pwm < current_duty);
+    drive(on ? cl : 0, on ? cr : 0);
+    step_pwm = (step_pwm + 1) % 10;
+
+    // Read Forward Acceleration Ax
+    float accel_x_mps2 = 0.0f;
+    uint8_t imu_buf[14];
+    if (HAL_I2C_Mem_Read(&hi2c1, MPU6050_ADDR, 0x3B, 1, imu_buf, 14, 50) == HAL_OK) {
+        int16_t raw_ax = (int16_t)((imu_buf[0] << 8) | imu_buf[1]);
+        accel_x_mps2 = ((float)raw_ax * (9.80665f / 16384.0f)) - bias_ax;
+    }
+
+    // Read Wheel Encoders
     uint32_t cur_left  = left_ticks_total;
     uint32_t cur_right = right_ticks_total;
 
@@ -147,65 +180,59 @@ int main(void)
 
     float dist_left_m  = (float)delta_left * METERS_PER_TICK;
     float dist_right_m = (float)delta_right * METERS_PER_TICK;
-    float delta_s_m    = (dist_left_m + dist_right_m) / 2.0f;
+    float delta_wheel_m = (dist_left_m + dist_right_m) / 2.0f;
 
-    // Linear wheel speed measurement (z_v)
-    float v_wheel_mps = delta_s_m / DT;
+    float v_wheel_mps = delta_wheel_m / DT;
+    total_dist_wheel_m += delta_wheel_m;
 
-    // -------------------------------------------------------------
-    // B. BASELINE UNFILTERED DEAD RECKONING (Drifts during slip!)
-    // -------------------------------------------------------------
-    raw_x_m += delta_s_m * cosf(heading_rad);
+    // Kalman Prediction Step
+    v_ekf_mps += accel_x_mps2 * DT;
+    if (v_ekf_mps < 0.0f) v_ekf_mps = 0.0f;
+    P_v += 0.02f;
 
-    // -------------------------------------------------------------
-    // C. KALMAN FILTER PREDICTION STEP (Propagate state with IMU)
-    // -------------------------------------------------------------
-    ekf_x_m   += ekf_v_mps * cosf(heading_rad) * DT;
-    ekf_v_mps += accel_x_mps2 * DT;
-    if (ekf_v_mps < 0.0f) ekf_v_mps = 0.0f; // Forward motion
-
-    // Propagate velocity variance: P = P + Q
-    P_v += 0.05f;
-
-    // -------------------------------------------------------------
-    // D. NOVELTY 1: DYNAMIC COVARIANCE ADAPTATION
-    // -------------------------------------------------------------
-    float delta_v = fabsf(v_wheel_mps - ekf_v_mps);
+    // Novelty 1: Dynamic Slip Detection
+    float delta_v = fabsf(v_wheel_mps - v_ekf_mps);
     float R_enc;
     char *status = "[NORMAL]";
 
-    if (delta_v > SLIP_THRESHOLD_MPS && v_wheel_mps > 0.20f) {
-        status = "[SLIP! EKF INFLATED 100x -> WHEELS IGNORED]";
-        R_enc = R_ENC_INFLATED; // Inflate noise 100x -> Kalman Gain drops to ~0!
+    if (delta_v > SLIP_THRESHOLD_MPS && v_wheel_mps > 0.15f) {
+        status = "[*** WHEEL SLIP DETECTED! ***]";
+        R_enc = R_ENC_INFLATED; // Reject wheels
     } else {
-        R_enc = R_ENC_NOMINAL;  // Normal traction trust
+        R_enc = R_ENC_NOMINAL;  // Trust wheels
     }
 
-    // -------------------------------------------------------------
-    // E. KALMAN FILTER MEASUREMENT UPDATE STEP
-    // -------------------------------------------------------------
+    // Kalman Update Step
     float S = P_v + R_enc;
-    float K = P_v / S;                      // Kalman Gain (0.0 to 1.0)
-    float innovation = v_wheel_mps - ekf_v_mps;
+    float K = P_v / S;
+    float innovation = v_wheel_mps - v_ekf_mps;
 
-    ekf_v_mps += K * innovation;            // Corrected velocity
-    P_v        = (1.0f - K) * P_v;           // Corrected variance
+    v_ekf_mps += K * innovation;
+    P_v        = (1.0f - K) * P_v;
 
-    // Zero-Velocity Update (ZUPT) when wheels stop
-    if (v_wheel_mps == 0.0f && fabsf(ekf_v_mps) < 0.15f) {
-        ekf_v_mps = 0.0f;
+    if (v_wheel_mps == 0.0f && cl == 0 && cr == 0) {
+        v_ekf_mps = 0.0f;
     }
 
-    // Format for printing
-    int raw_cm = (int)(raw_x_m * 100.0f);
-    int ekf_cm = (int)(ekf_x_m * 100.0f);
-    int v_wh   = (int)(v_wheel_mps * 100.0f);
-    int v_ekf  = (int)(ekf_v_mps * 100.0f);
+    total_dist_true_m += v_ekf_mps * DT;
 
-    printf("RAW_X: %4d cm | EKF_X: %4d cm | V_WH: %3d cm/s | V_EKF: %3d cm/s | %s\r\n",
-           raw_cm, ekf_cm, v_wh, v_ekf, status);
+    float slip_drift_prevented_m = total_dist_wheel_m - total_dist_true_m;
+    if (slip_drift_prevented_m < 0.0f) slip_drift_prevented_m = 0.0f;
 
-    HAL_Delay(100); // 10 Hz rate
+    // Print Telemetry at 10 Hz (every 2nd tick)
+    static uint8_t print_div = 0;
+    if (++print_div >= 2) {
+        print_div = 0;
+        int d_true_cm = (int)(total_dist_true_m * 100.0f);
+        int d_wh_cm   = (int)(total_dist_wheel_m * 100.0f);
+        int drift_cm  = (int)(slip_drift_prevented_m * 100.0f);
+        int spd_wh    = (int)(v_wheel_mps * 100.0f);
+
+        printf("D_TRUE: %4d cm | D_WHEEL: %4d cm | DRIFT_PREVENTED: %4d cm | V_WH:%3d | %s\r\n",
+               d_true_cm, d_wh_cm, drift_cm, spd_wh, status);
+    }
+
+    HAL_Delay(50); // 20 Hz loop
   }
 }
 
@@ -227,6 +254,7 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
+  // Encoders: PC0 (Left) & PC1 (Right)
   GPIO_InitStruct.Pin = GPIO_PIN_0 | GPIO_PIN_1;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
@@ -240,6 +268,22 @@ static void MX_GPIO_Init(void)
 
   HAL_NVIC_SetPriority(EXTI1_IRQn, 2, 0);
   HAL_NVIC_EnableIRQ(EXTI1_IRQn);
+
+  // Left Motor (PA8, PA9) & Right Motor (PA10)
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10, GPIO_PIN_RESET);
+  GPIO_InitStruct.Pin = GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  // Right Motor (PB3, PB5, PB10)
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3 | GPIO_PIN_5 | GPIO_PIN_10, GPIO_PIN_RESET);
+  GPIO_InitStruct.Pin = GPIO_PIN_3 | GPIO_PIN_5 | GPIO_PIN_10;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 }
 
 void EXTI0_IRQHandler(void) {

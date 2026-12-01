@@ -1,0 +1,696 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c (Copy entire file into Core/Src/main.c)
+  * @brief          : TerraNav Complete Rover Firmware (Phase 2 Demo)
+  * @board          : STM32F446RE Nucleo-64
+  * @team           : Kalman X (26NGB20215)
+  *
+  * ZERO EXTRA HAL MODULES NEEDED (uses GPIO + I2C1 + USART2 only!)
+  *
+  * HARDWARE PINOUT:
+  *   Motors (L298N)   : Left  -> IN1 PA8 (D7),  IN2 PA9 (D8)
+  *                      Right -> IN3 PA10 (D2), IN4 PB3 (D3) + mirror PB5/PB10
+  *   Encoders (LM393) : Left  -> PC0 (EXTI0), Right -> PC1 (EXTI1)
+  *   IMU (MPU-6050)   : SCL   -> PB8 (D15),   SDA   -> PB9 (D14)
+  *   Ultrasonics x3   : Left  -> TRIG PA4, ECHO PA6
+  *                      Right -> TRIG PB0, ECHO PB1
+  *                      Center-> TRIG PC2, ECHO PC3
+  *   LoRa (SX1278)    : NSS/CS-> PB12, SCK -> PB13, MISO -> PB14, MOSI -> PB15, RST -> PC7
+  *   USB Serial       : USART2 (PA2/PA3) @ 115200 baud
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+#include "main.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846f
+#endif
+
+/* =========================================================================
+ * 1. PIN DEFINITIONS
+ * ========================================================================= */
+/* L298N Motor Pins */
+#define L_IN1_PORT          GPIOA
+#define L_IN1_PIN           GPIO_PIN_8
+#define L_IN2_PORT          GPIOA
+#define L_IN2_PIN           GPIO_PIN_9
+#define R_IN3_PORT          GPIOA
+#define R_IN3_PIN           GPIO_PIN_10
+#define R_IN4_PORT          GPIOB
+#define R_IN4_PIN           GPIO_PIN_3
+
+#define LEFT_INVERT         1
+#define RIGHT_INVERT        0
+
+/* 3x HC-SR04 Ultrasonic Pins */
+#define TRIG_LEFT_PORT      GPIOA
+#define TRIG_LEFT_PIN       GPIO_PIN_4
+#define ECHO_LEFT_PORT      GPIOA
+#define ECHO_LEFT_PIN       GPIO_PIN_6
+
+#define TRIG_RIGHT_PORT     GPIOB
+#define TRIG_RIGHT_PIN      GPIO_PIN_0
+#define ECHO_RIGHT_PORT     GPIOB
+#define ECHO_RIGHT_PIN      GPIO_PIN_1
+
+#define TRIG_CENTER_PORT    GPIOC
+#define TRIG_CENTER_PIN     GPIO_PIN_2
+#define ECHO_CENTER_PORT    GPIOC
+#define ECHO_CENTER_PIN     GPIO_PIN_3
+
+/* LoRa SX1278 Pins (Software SPI - no HAL_SPI module required!) */
+#define LORA_NSS_PORT       GPIOB
+#define LORA_NSS_PIN        GPIO_PIN_12
+#define LORA_SCK_PORT       GPIOB
+#define LORA_SCK_PIN        GPIO_PIN_13
+#define LORA_MISO_PORT      GPIOB
+#define LORA_MISO_PIN       GPIO_PIN_14
+#define LORA_MOSI_PORT      GPIOB
+#define LORA_MOSI_PIN       GPIO_PIN_15
+#define LORA_RST_PORT       GPIOC
+#define LORA_RST_PIN        GPIO_PIN_7
+
+/* =========================================================================
+ * 2. TUNING & PHYSICAL CONSTANTS
+ * ========================================================================= */
+#define WHEEL_RADIUS_M      0.033f
+#define ENCODER_PPR         20.0f
+#define MPU6050_ADDR        (0x68 << 1)
+
+#define SLIP_THRESHOLD_MPS  0.22f
+#define R_ENC_NOMINAL       0.02f
+#define R_ENC_INFLATED      2.00f    // 100x covariance inflation during slip
+#define MIN_SAFETY_DIST_CM  15       // Virtual Bumper stop threshold
+
+/* =========================================================================
+ * 3. BINARY LORA PACKET (19 BYTES - MATCHES esp32_lora_base.ino)
+ * ========================================================================= */
+typedef struct __attribute__((packed)) {
+  uint8_t  sync;       // 0xAA
+  int16_t  raw_x_cm;
+  int16_t  raw_y_cm;
+  int16_t  ekf_x_cm;
+  int16_t  ekf_y_cm;
+  int16_t  yaw_ddeg;   // tenths of a degree
+  int16_t  v_wh_cms;
+  int16_t  v_ekf_cms;
+  uint8_t  dist_l_cm;
+  uint8_t  dist_c_cm;
+  uint8_t  dist_r_cm;
+  uint8_t  flags;      // Bit0: Slip, Bit1: MagJam, Bit2: Bumper, Bit3: RTL
+} RoverBinaryPacket;
+
+/* =========================================================================
+ * 4. GLOBALS & PERIPHERALS
+ * ========================================================================= */
+I2C_HandleTypeDef hi2c1;
+UART_HandleTypeDef huart2;
+
+volatile uint32_t left_ticks_total  = 0;
+volatile uint32_t right_ticks_total = 0;
+
+static float bias_ax = 0.0f;
+static float bias_gz = 0.0f;
+
+static float raw_x_m     = 0.0f;
+static float raw_y_m     = 0.0f;
+static float ekf_x_m     = 0.0f;
+static float ekf_y_m     = 0.0f;
+static float ekf_v_mps   = 0.0f;
+static float P_v         = 0.1f;
+static float heading_rad = 0.0f;
+
+static int cl = 1, cr = 1;       // Autonomous forward at boot (press 'x' to stop)
+static int duty = 7;             // 70% speed
+static int step_pwm = 0;
+static int kick = 150;
+
+static uint8_t slip_flag   = 0;
+static uint8_t bumper_flag = 0;
+static uint8_t lora_ok     = 0;
+
+static uint32_t dist_l_cm = 150;
+static uint32_t dist_c_cm = 150;
+static uint32_t dist_r_cm = 150;
+
+/* Prototypes */
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART2_UART_Init(void);
+static void MX_I2C1_Init(void);
+
+int __io_putchar(int ch) {
+  HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, 10);
+  return ch;
+}
+
+/* =========================================================================
+ * 5. MICROSECOND TIMER & MOTOR CONTROL
+ * ========================================================================= */
+static void DWT_Delay_Init(void) {
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+static void delay_us(uint32_t us) {
+  uint32_t start = DWT->CYCCNT;
+  uint32_t ticks = us * (SystemCoreClock / 1000000);
+  while ((DWT->CYCCNT - start) < ticks);
+}
+
+static void drive(int left, int right) {
+  if (LEFT_INVERT)  left  = -left;
+  if (RIGHT_INVERT) right = -right;
+
+  HAL_GPIO_WritePin(L_IN1_PORT, L_IN1_PIN, left  > 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(L_IN2_PORT, L_IN2_PIN, left  < 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+  HAL_GPIO_WritePin(R_IN3_PORT, R_IN3_PIN, right > 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(R_IN4_PORT, R_IN4_PIN, right < 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5,  right > 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, right < 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+/* =========================================================================
+ * 6. HC-SR04 ULTRASONIC READER (Fast 8.5ms timeout)
+ * ========================================================================= */
+static uint32_t Sonar_Read(GPIO_TypeDef *tp, uint16_t tpin, GPIO_TypeDef *ep, uint16_t epin) {
+  HAL_GPIO_WritePin(tp, tpin, GPIO_PIN_RESET);
+  delay_us(2);
+  HAL_GPIO_WritePin(tp, tpin, GPIO_PIN_SET);
+  delay_us(10);
+  HAL_GPIO_WritePin(tp, tpin, GPIO_PIN_RESET);
+
+  uint32_t cpu_mhz = SystemCoreClock / 1000000;
+  uint32_t t0 = DWT->CYCCNT;
+  uint32_t wait_rise = 2000 * cpu_mhz;
+  while (!HAL_GPIO_ReadPin(ep, epin)) {
+    if ((DWT->CYCCNT - t0) > wait_rise) return 200;
+  }
+
+  uint32_t echo_start = DWT->CYCCNT;
+  uint32_t max_echo = 8500 * cpu_mhz;
+  while (HAL_GPIO_ReadPin(ep, epin)) {
+    if ((DWT->CYCCNT - echo_start) > max_echo) return 150;
+  }
+  uint32_t pulse_us = (DWT->CYCCNT - echo_start) / cpu_mhz;
+  uint32_t cm = pulse_us / 58;
+  return (cm == 0) ? 200 : cm;
+}
+
+/* =========================================================================
+ * 7. SX1278 LORA DRIVER (Software SPI - 433 MHz, SF7, BW125, CR4/5)
+ * ========================================================================= */
+#define REG_FIFO                 0x00
+#define REG_OP_MODE              0x01
+#define REG_FRF_MSB              0x06
+#define REG_FRF_MID              0x07
+#define REG_FRF_LSB              0x08
+#define REG_PA_CONFIG            0x09
+#define REG_LNA                  0x0C
+#define REG_FIFO_ADDR_PTR        0x0D
+#define REG_FIFO_TX_BASE_ADDR    0x0E
+#define REG_FIFO_RX_BASE_ADDR    0x0F
+#define REG_FIFO_RX_CURRENT_ADDR 0x10
+#define REG_IRQ_FLAGS            0x12
+#define REG_RX_NB_BYTES          0x13
+#define REG_MODEM_CONFIG_1       0x1D
+#define REG_MODEM_CONFIG_2       0x1E
+#define REG_PAYLOAD_LENGTH       0x22
+#define REG_MODEM_CONFIG_3       0x26
+#define REG_SYNC_WORD            0x39
+#define REG_VERSION              0x42
+
+static uint8_t SoftSPI_Transfer(uint8_t byte_out) {
+  uint8_t byte_in = 0;
+  for (int i = 7; i >= 0; i--) {
+    HAL_GPIO_WritePin(LORA_MOSI_PORT, LORA_MOSI_PIN, (byte_out & (1 << i)) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    delay_us(1);
+    HAL_GPIO_WritePin(LORA_SCK_PORT, LORA_SCK_PIN, GPIO_PIN_SET);
+    delay_us(1);
+    if (HAL_GPIO_ReadPin(LORA_MISO_PORT, LORA_MISO_PIN) == GPIO_PIN_SET) {
+      byte_in |= (1 << i);
+    }
+    HAL_GPIO_WritePin(LORA_SCK_PORT, LORA_SCK_PIN, GPIO_PIN_RESET);
+  }
+  return byte_in;
+}
+
+static uint8_t LoRa_ReadReg(uint8_t addr) {
+  HAL_GPIO_WritePin(LORA_NSS_PORT, LORA_NSS_PIN, GPIO_PIN_RESET);
+  SoftSPI_Transfer((uint8_t)(addr & 0x7F));
+  uint8_t val = SoftSPI_Transfer(0x00);
+  HAL_GPIO_WritePin(LORA_NSS_PORT, LORA_NSS_PIN, GPIO_PIN_SET);
+  return val;
+}
+
+static void LoRa_WriteReg(uint8_t addr, uint8_t val) {
+  HAL_GPIO_WritePin(LORA_NSS_PORT, LORA_NSS_PIN, GPIO_PIN_RESET);
+  SoftSPI_Transfer((uint8_t)(addr | 0x80));
+  SoftSPI_Transfer(val);
+  HAL_GPIO_WritePin(LORA_NSS_PORT, LORA_NSS_PIN, GPIO_PIN_SET);
+}
+
+static uint8_t LoRa_Init(void) {
+  HAL_GPIO_WritePin(LORA_NSS_PORT, LORA_NSS_PIN, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(LORA_SCK_PORT, LORA_SCK_PIN, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(LORA_RST_PORT, LORA_RST_PIN, GPIO_PIN_RESET);
+  HAL_Delay(10);
+  HAL_GPIO_WritePin(LORA_RST_PORT, LORA_RST_PIN, GPIO_PIN_SET);
+  HAL_Delay(10);
+
+  uint8_t ver = LoRa_ReadReg(REG_VERSION);
+  if (ver != 0x12) {
+    return 0;
+  }
+
+  LoRa_WriteReg(REG_OP_MODE, 0x80); // Sleep + LoRa mode
+  HAL_Delay(5);
+
+  // 433.0 MHz
+  LoRa_WriteReg(REG_FRF_MSB, 0x6C);
+  LoRa_WriteReg(REG_FRF_MID, 0x40);
+  LoRa_WriteReg(REG_FRF_LSB, 0x00);
+
+  LoRa_WriteReg(REG_FIFO_TX_BASE_ADDR, 0x00);
+  LoRa_WriteReg(REG_FIFO_RX_BASE_ADDR, 0x00);
+  LoRa_WriteReg(REG_LNA, 0x23);
+  LoRa_WriteReg(REG_PA_CONFIG, 0x8F);       // +17 dBm PA_BOOST
+  LoRa_WriteReg(REG_MODEM_CONFIG_1, 0x72);  // BW 125kHz, CR 4/5, Explicit
+  LoRa_WriteReg(REG_MODEM_CONFIG_2, 0x74);  // SF7, CRC ON
+  LoRa_WriteReg(REG_MODEM_CONFIG_3, 0x04);  // AGC Auto ON
+  LoRa_WriteReg(REG_SYNC_WORD, 0x12);
+  LoRa_WriteReg(REG_OP_MODE, 0x85);         // RX Continuous
+  return 1;
+}
+
+static void LoRa_SendBinary(const uint8_t *data, uint8_t len) {
+  if (!lora_ok) return;
+  LoRa_WriteReg(REG_OP_MODE, 0x81); // Standby
+  LoRa_WriteReg(REG_FIFO_ADDR_PTR, 0x00);
+  for (uint8_t i = 0; i < len; i++) {
+    LoRa_WriteReg(REG_FIFO, data[i]);
+  }
+  LoRa_WriteReg(REG_PAYLOAD_LENGTH, len);
+  LoRa_WriteReg(REG_IRQ_FLAGS, 0xFF);
+  LoRa_WriteReg(REG_OP_MODE, 0x83); // TX Mode
+
+  uint32_t t0 = HAL_GetTick();
+  while ((LoRa_ReadReg(REG_IRQ_FLAGS) & 0x08) == 0) {
+    if ((HAL_GetTick() - t0) > 60) break;
+  }
+  LoRa_WriteReg(REG_IRQ_FLAGS, 0xFF);
+  LoRa_WriteReg(REG_OP_MODE, 0x85); // RX Continuous
+}
+
+static int LoRa_PollCommand(void) {
+  if (!lora_ok) return -1;
+  uint8_t irq = LoRa_ReadReg(REG_IRQ_FLAGS);
+  if (irq & 0x40) {
+    uint8_t len = LoRa_ReadReg(REG_RX_NB_BYTES);
+    uint8_t addr = LoRa_ReadReg(REG_FIFO_RX_CURRENT_ADDR);
+    LoRa_WriteReg(REG_FIFO_ADDR_PTR, addr);
+    int cmd = -1;
+    if (len > 0 && !(irq & 0x20)) {
+      cmd = (int)LoRa_ReadReg(REG_FIFO);
+    }
+    LoRa_WriteReg(REG_IRQ_FLAGS, 0xFF);
+    return cmd;
+  }
+  return -1;
+}
+
+static void Handle_DriveCommand(uint8_t c) {
+  switch (c) {
+    case 'w': cl =  1; cr =  1; kick = 150; break;
+    case 's': cl = -1; cr = -1; kick = 150; break;
+    case 'a': cl = -1; cr =  1; kick = 150; break;
+    case 'd': cl =  1; cr = -1; kick = 150; break;
+    case 'x': case ' ': cl = 0; cr = 0; drive(0, 0); break;
+    case '+': if (duty < 10) duty++; break;
+    case '-': if (duty > 3)  duty--; break;
+  }
+}
+
+/* =========================================================================
+ * 8. MAIN APPLICATION
+ * ========================================================================= */
+int main(void)
+{
+  HAL_Init();
+  SystemClock_Config();
+
+  MX_GPIO_Init();
+  MX_USART2_UART_Init();
+  MX_I2C1_Init();
+  DWT_Delay_Init();
+
+  drive(0, 0);
+
+  printf("\r\n========================================================\r\n");
+  printf("   KALMAN X: TERRANAV PHASE 2 FULL ROVER FIRMWARE       \r\n");
+  printf("========================================================\r\n");
+
+  // 1. Initialize LoRa SX1278
+  lora_ok = LoRa_Init();
+  if (lora_ok) {
+    printf("[OK] SX1278 LoRa initialized @ 433 MHz!\r\n");
+  } else {
+    printf("[WARN] SX1278 not detected on PB12..PB15 (streaming via USB Serial).\r\n");
+  }
+
+  // 2. Wake up MPU-6050 + Set 42Hz DLPF
+  uint8_t pwr = 0x01, dlpf = 0x03;
+  HAL_I2C_Mem_Write(&hi2c1, MPU6050_ADDR, 0x6B, 1, &pwr, 1, 100);
+  HAL_Delay(30);
+  HAL_I2C_Mem_Write(&hi2c1, MPU6050_ADDR, 0x1A, 1, &dlpf, 1, 100);
+
+  // 3. Stationary Calibration (2 seconds)
+  printf("[CALIB] Keep rover still for 2 seconds...\r\n");
+  float sum_ax = 0.0f, sum_gz = 0.0f;
+  const int CALIB_SAMPLES = 200;
+  for (int i = 0; i < CALIB_SAMPLES; i++) {
+    uint8_t buf[14];
+    if (HAL_I2C_Mem_Read(&hi2c1, MPU6050_ADDR, 0x3B, 1, buf, 14, 50) == HAL_OK) {
+      int16_t raw_ax = (int16_t)((buf[0] << 8) | buf[1]);
+      int16_t raw_gz = (int16_t)((buf[12] << 8) | buf[13]);
+      sum_ax += (float)raw_ax * (9.80665f / 16384.0f);
+      sum_gz += (float)raw_gz;
+    }
+    HAL_Delay(10);
+  }
+  bias_ax = sum_ax / CALIB_SAMPLES;
+  bias_gz = (sum_gz / CALIB_SAMPLES) * (3.14159f / (180.0f * 131.0f));
+  printf("[OK] Calibrated! Starting autonomous mission...\r\n");
+
+  uint32_t last_left_ticks  = 0;
+  uint32_t last_right_ticks = 0;
+  const float METERS_PER_TICK = (2.0f * M_PI * WHEEL_RADIUS_M) / ENCODER_PPR;
+
+  uint32_t last_nav_ms  = HAL_GetTick();
+  uint32_t last_tx_ms   = HAL_GetTick();
+  uint32_t last_pwm_ms  = HAL_GetTick();
+  uint8_t  sonar_phase  = 0;
+
+  while (1)
+  {
+    uint32_t now = HAL_GetTick();
+
+    // A. Check USB or LoRa for tele-op commands
+    uint8_t rx_byte;
+    if (HAL_UART_Receive(&huart2, &rx_byte, 1, 0) == HAL_OK) {
+      Handle_DriveCommand(rx_byte);
+    }
+    int lora_cmd = LoRa_PollCommand();
+    if (lora_cmd >= 0) {
+      Handle_DriveCommand((uint8_t)lora_cmd);
+    }
+
+    // B. Fast 2ms Software PWM Tick for smooth motor control
+    if ((now - last_pwm_ms) >= 2) {
+      last_pwm_ms = now;
+      if (bumper_flag) {
+        drive(0, 0);
+      } else {
+        int cur_duty = (kick > 0) ? 10 : duty;
+        if (kick > 0) kick--;
+        int on = (step_pwm < cur_duty);
+        drive(on ? cl : 0, on ? cr : 0);
+        step_pwm = (step_pwm + 1) % 10;
+      }
+    }
+
+    // C. 20 Hz (50ms) AEKF + Sensor Fusion Loop
+    if ((now - last_nav_ms) >= 50) {
+      float dt = (float)(now - last_nav_ms) / 1000.0f;
+      last_nav_ms = now;
+
+      // Interleave 3 ultrasonics (1 per 50ms tick -> ~6.6 Hz each)
+      if (sonar_phase == 0)      dist_l_cm = Sonar_Read(TRIG_LEFT_PORT, TRIG_LEFT_PIN, ECHO_LEFT_PORT, ECHO_LEFT_PIN);
+      else if (sonar_phase == 1) dist_c_cm = Sonar_Read(TRIG_CENTER_PORT, TRIG_CENTER_PIN, ECHO_CENTER_PORT, ECHO_CENTER_PIN);
+      else                       dist_r_cm = Sonar_Read(TRIG_RIGHT_PORT, TRIG_RIGHT_PIN, ECHO_RIGHT_PORT, ECHO_RIGHT_PIN);
+      sonar_phase = (sonar_phase + 1) % 3;
+
+      // Virtual Bumper: Stop forward drive if obstacle < 15 cm
+      if ((cl > 0 || cr > 0) &&
+          (dist_c_cm < MIN_SAFETY_DIST_CM || dist_l_cm < MIN_SAFETY_DIST_CM || dist_r_cm < MIN_SAFETY_DIST_CM)) {
+        bumper_flag = 1;
+        drive(0, 0);
+      } else {
+        bumper_flag = 0;
+      }
+
+      // Read MPU-6050
+      float accel_x_mps2 = 0.0f;
+      uint8_t imu_buf[14];
+      if (HAL_I2C_Mem_Read(&hi2c1, MPU6050_ADDR, 0x3B, 1, imu_buf, 14, 20) == HAL_OK) {
+        int16_t raw_ax = (int16_t)((imu_buf[0] << 8) | imu_buf[1]);
+        int16_t raw_gz = (int16_t)((imu_buf[12] << 8) | imu_buf[13]);
+
+        accel_x_mps2 = ((float)raw_ax * (9.80665f / 16384.0f)) - bias_ax;
+        float gz_cal = ((float)raw_gz * (3.14159f / (180.0f * 131.0f))) - bias_gz;
+
+        heading_rad += gz_cal * dt;
+        while (heading_rad > M_PI)  heading_rad -= (2.0f * M_PI);
+        while (heading_rad < -M_PI) heading_rad += (2.0f * M_PI);
+      }
+
+      // Read Wheel Encoders
+      uint32_t cur_l = left_ticks_total;
+      uint32_t cur_r = right_ticks_total;
+      float d_l = (float)(cur_l - last_left_ticks) * METERS_PER_TICK;
+      float d_r = (float)(cur_r - last_right_ticks) * METERS_PER_TICK;
+      last_left_ticks  = cur_l;
+      last_right_ticks = cur_r;
+
+      float delta_s = (d_l + d_r) / 2.0f;
+      float v_wheel_mps = delta_s / dt;
+
+      // Baseline Raw Dead Reckoning
+      raw_x_m += delta_s * cosf(heading_rad);
+      raw_y_m += delta_s * sinf(heading_rad);
+
+      // AEKF Prediction
+      ekf_v_mps += accel_x_mps2 * dt;
+      if (ekf_v_mps < 0.0f) ekf_v_mps = 0.0f;
+      P_v += 0.02f;
+
+      // Novelty 1: Slip Detection & Covariance Inflation
+      float delta_v = fabsf(v_wheel_mps - ekf_v_mps);
+      float R_enc;
+      if (delta_v > SLIP_THRESHOLD_MPS && v_wheel_mps > 0.15f) {
+        slip_flag = 1;
+        R_enc = R_ENC_INFLATED; // 100x inflation -> reject wheels
+      } else {
+        slip_flag = 0;
+        R_enc = R_ENC_NOMINAL;
+      }
+
+      // AEKF Update
+      float K = P_v / (P_v + R_enc);
+      ekf_v_mps += K * (v_wheel_mps - ekf_v_mps);
+      P_v        = (1.0f - K) * P_v;
+
+      if (v_wheel_mps == 0.0f && fabsf(ekf_v_mps) < 0.10f) {
+        ekf_v_mps = 0.0f;
+      }
+
+      ekf_x_m += ekf_v_mps * cosf(heading_rad) * dt;
+      ekf_y_m += ekf_v_mps * sinf(heading_rad) * dt;
+
+      // D. Transmit Telemetry at ~4 Hz (every 250ms)
+      if ((now - last_tx_ms) >= 250) {
+        last_tx_ms = now;
+
+        int rx_cm  = (int)(raw_x_m * 100.0f);
+        int ry_cm  = (int)(raw_y_m * 100.0f);
+        int ex_cm  = (int)(ekf_x_m * 100.0f);
+        int ey_cm  = (int)(ekf_y_m * 100.0f);
+        int y_ddeg = (int)((heading_rad * 180.0f / M_PI) * 10.0f);
+        int vw_cms = (int)(v_wheel_mps * 100.0f);
+        int ve_cms = (int)(ekf_v_mps * 100.0f);
+        uint8_t flags = (slip_flag ? 1 : 0) | (bumper_flag ? 4 : 0);
+
+        // 1. Send 19-byte Binary Packet over LoRa to ESP32 Base Station
+        RoverBinaryPacket pkt;
+        pkt.sync      = 0xAA;
+        pkt.raw_x_cm  = (int16_t)rx_cm;
+        pkt.raw_y_cm  = (int16_t)ry_cm;
+        pkt.ekf_x_cm  = (int16_t)ex_cm;
+        pkt.ekf_y_cm  = (int16_t)ey_cm;
+        pkt.yaw_ddeg  = (int16_t)y_ddeg;
+        pkt.v_wh_cms  = (int16_t)vw_cms;
+        pkt.v_ekf_cms = (int16_t)ve_cms;
+        pkt.dist_l_cm = (uint8_t)(dist_l_cm > 255 ? 255 : dist_l_cm);
+        pkt.dist_c_cm = (uint8_t)(dist_c_cm > 255 ? 255 : dist_c_cm);
+        pkt.dist_r_cm = (uint8_t)(dist_r_cm > 255 ? 255 : dist_r_cm);
+        pkt.flags     = flags;
+        LoRa_SendBinary((const uint8_t *)&pkt, sizeof(RoverBinaryPacket));
+
+        // 2. Also stream Dashboard CSV over USB Serial
+        int y_int = y_ddeg / 10;
+        int y_dec = abs(y_ddeg) % 10;
+        printf("PKT,%d,%d,%d,%d,%d.%d,%d,%d,%lu,%lu,%lu,-65,%u\r\n",
+               rx_cm, ry_cm, ex_cm, ey_cm, y_int, y_dec,
+               vw_cms, ve_cms,
+               (unsigned long)dist_l_cm, (unsigned long)dist_c_cm, (unsigned long)dist_r_cm,
+               flags);
+      }
+    }
+  }
+}
+
+/* =========================================================================
+ * 9. INTERRUPTS & PERIPHERAL INITIALIZATION
+ * ========================================================================= */
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
+  if (GPIO_Pin == GPIO_PIN_0)      left_ticks_total++;
+  else if (GPIO_Pin == GPIO_PIN_1) right_ticks_total++;
+}
+
+void EXTI0_IRQHandler(void) { HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_0); }
+void EXTI1_IRQHandler(void) { HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_1); }
+
+static void MX_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_SYSCFG_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  // Encoders: PC0 (Left) & PC1 (Right)
+  GPIO_InitStruct.Pin = GPIO_PIN_0 | GPIO_PIN_1;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+  __HAL_GPIO_EXTI_CLEAR_IT(GPIO_PIN_0);
+  __HAL_GPIO_EXTI_CLEAR_IT(GPIO_PIN_1);
+  HAL_NVIC_SetPriority(EXTI0_IRQn, 2, 0); HAL_NVIC_EnableIRQ(EXTI0_IRQn);
+  HAL_NVIC_SetPriority(EXTI1_IRQn, 2, 0); HAL_NVIC_EnableIRQ(EXTI1_IRQn);
+
+  // Motor Outputs: PA8, PA9, PA10 & PB3, PB5, PB10
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10, GPIO_PIN_RESET);
+  GPIO_InitStruct.Pin = GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3 | GPIO_PIN_5 | GPIO_PIN_10, GPIO_PIN_RESET);
+  GPIO_InitStruct.Pin = GPIO_PIN_3 | GPIO_PIN_5 | GPIO_PIN_10;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  // Sonar TRIGs: PA4 (Left), PB0 (Right), PC2 (Center)
+  HAL_GPIO_WritePin(TRIG_LEFT_PORT, TRIG_LEFT_PIN, GPIO_PIN_RESET);
+  GPIO_InitStruct.Pin = TRIG_LEFT_PIN;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(TRIG_LEFT_PORT, &GPIO_InitStruct);
+
+  HAL_GPIO_WritePin(TRIG_RIGHT_PORT, TRIG_RIGHT_PIN, GPIO_PIN_RESET);
+  GPIO_InitStruct.Pin = TRIG_RIGHT_PIN;
+  HAL_GPIO_Init(TRIG_RIGHT_PORT, &GPIO_InitStruct);
+
+  HAL_GPIO_WritePin(TRIG_CENTER_PORT, TRIG_CENTER_PIN, GPIO_PIN_RESET);
+  GPIO_InitStruct.Pin = TRIG_CENTER_PIN;
+  HAL_GPIO_Init(TRIG_CENTER_PORT, &GPIO_InitStruct);
+
+  // Sonar ECHOs: PA6 (Left), PB1 (Right), PC3 (Center)
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Pin = ECHO_LEFT_PIN;   HAL_GPIO_Init(ECHO_LEFT_PORT, &GPIO_InitStruct);
+  GPIO_InitStruct.Pin = ECHO_RIGHT_PIN;  HAL_GPIO_Init(ECHO_RIGHT_PORT, &GPIO_InitStruct);
+  GPIO_InitStruct.Pin = ECHO_CENTER_PIN; HAL_GPIO_Init(ECHO_CENTER_PORT, &GPIO_InitStruct);
+
+  // LoRa Software SPI Outputs: NSS (PB12), SCK (PB13), MOSI (PB15), RST (PC7)
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+
+  HAL_GPIO_WritePin(LORA_NSS_PORT, LORA_NSS_PIN, GPIO_PIN_SET);
+  GPIO_InitStruct.Pin = LORA_NSS_PIN; HAL_GPIO_Init(LORA_NSS_PORT, &GPIO_InitStruct);
+
+  HAL_GPIO_WritePin(LORA_SCK_PORT, LORA_SCK_PIN, GPIO_PIN_RESET);
+  GPIO_InitStruct.Pin = LORA_SCK_PIN; HAL_GPIO_Init(LORA_SCK_PORT, &GPIO_InitStruct);
+
+  HAL_GPIO_WritePin(LORA_MOSI_PORT, LORA_MOSI_PIN, GPIO_PIN_RESET);
+  GPIO_InitStruct.Pin = LORA_MOSI_PIN; HAL_GPIO_Init(LORA_MOSI_PORT, &GPIO_InitStruct);
+
+  HAL_GPIO_WritePin(LORA_RST_PORT, LORA_RST_PIN, GPIO_PIN_SET);
+  GPIO_InitStruct.Pin = LORA_RST_PIN; HAL_GPIO_Init(LORA_RST_PORT, &GPIO_InitStruct);
+
+  // LoRa MISO Input: PB14
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Pin = LORA_MISO_PIN; HAL_GPIO_Init(LORA_MISO_PORT, &GPIO_InitStruct);
+}
+
+static void MX_I2C1_Init(void)
+{
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.ClockSpeed = 400000;
+  hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  HAL_I2C_Init(&hi2c1);
+}
+
+static void MX_USART2_UART_Init(void)
+{
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  HAL_UART_Init(&huart2);
+}
+
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+  __HAL_RCC_PWR_CLK_ENABLE();
+  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE3);
+
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+  RCC_OscInitStruct.PLL.PLLM = 16;
+  RCC_OscInitStruct.PLL.PLLN = 336;
+  RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV4;
+  RCC_OscInitStruct.PLL.PLLQ = 2;
+  RCC_OscInitStruct.PLL.PLLR = 2;
+  HAL_RCC_OscConfig(&RCC_OscInitStruct);
+
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+  HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2);
+}
+
+void Error_Handler(void)
+{
+  __disable_irq();
+  while (1) {}
+}
